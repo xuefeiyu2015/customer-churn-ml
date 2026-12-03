@@ -19,7 +19,6 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +39,7 @@ from customer_churn_ml.evaluation import (
     compute_metrics,
     positive_class_proba,
 )
-from customer_churn_ml.persistence import load_model, save_model
+from customer_churn_ml.persistence import compute_sha256, load_model, save_model
 from customer_churn_ml.preprocessing import (
     TARGET_COLUMN,
     build_preprocessor,
@@ -121,11 +120,8 @@ def split_data(
 
 
 def file_sha256(path: str | Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    """SHA-256 of the training data file (kept for compatibility; see ``compute_sha256``)."""
+    return compute_sha256(path)
 
 
 # ---------------------------------------------------------------- model
@@ -213,7 +209,8 @@ def run_training(
     }
     saved_model, saved_meta = save_model(pipeline, model_path, metadata, overwrite=overwrite)
 
-    reloaded = load_model(saved_model)
+    # Strict path: the reloaded bytes must match the checksum just recorded.
+    reloaded = load_model(saved_model, verify=True)
     if not np.array_equal(
         positive_class_proba(reloaded, X_test), positive_class_proba(pipeline, X_test)
     ):

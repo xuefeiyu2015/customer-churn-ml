@@ -88,7 +88,7 @@ No feature-importance chart is included: the analysis did not study feature attr
 |---|---|---|
 | `preprocessing.py` | `clean_features`: raw CSV-style rows → validated features (normalization, TotalCharges rule, Yes/No → 1/0; drops `customerID`/`Churn`). `prepare_target`: target → 0/1. `build_preprocessor`: one-hot + scaling `ColumnTransformer` (40 features). | Training and inference |
 | `evaluation.py` | Pure metrics: `compute_k`, `precision_at_k`, `lift_at_k`, `positive_class_proba`, `compute_metrics`. Non-1D scores are rejected. | Training |
-| `persistence.py` | `save_model`, `load_model` and `load_metadata`: a joblib artifact plus a JSON metadata sidecar, with overwrite protection. | Training and inference |
+| `persistence.py` | `save_model`, `load_model`, `load_verified_model`, `verify_artifact` and `load_metadata`: a joblib artifact plus a JSON metadata sidecar with a SHA-256 checksum and content-based `model_version`, overwrite protection and strict integrity checks. | Training and inference |
 | `training.py` | Load → split → fit → evaluate → save → reload and verify. Also provides the command-line entry point. | Training |
 
 **Why persist the whole Pipeline?** Cleaning, encoding, scaling and the model are saved as one sklearn `Pipeline`, so inference takes the same raw customer rows as training and applies identical transformations. This avoids training-serving skew.
@@ -129,7 +129,7 @@ import pandas as pd
 from customer_churn_ml.evaluation import positive_class_proba
 from customer_churn_ml.persistence import load_metadata, load_model
 
-model = load_model("models/churn_random_forest.joblib")  # trusted files only
+model = load_model("models/churn_random_forest.joblib")  # trusted files only; no integrity check
 
 # Raw rows exactly as in the CSV; customerID is ignored, Churn is not needed.
 customers = pd.read_csv("data/WA_Fn-UseC_-Telco-Customer-Churn.csv").drop(columns="Churn")
@@ -142,10 +142,40 @@ print(load_metadata("models/churn_random_forest.joblib")["metadata"]["holdout_me
 
 Invalid inputs raise `ValueError`: missing columns or values, non-numeric numbers, non-Yes/No binary values, and a blank `TotalCharges` with `tenure > 0`.
 
+### Artifact identity and strict loading
+
+Every model saved by `save_model` gets these top-level fields in its `.json` sidecar (the caller's metadata stays under `"metadata"`):
+
+| Field | Example | Meaning |
+|---|---|---|
+| `artifact_sha256` | `3f2a9c1b…` (64 hex) | SHA-256 of the exact `.joblib` bytes, computed before the file is renamed into place |
+| `model_version` | `sha256-3f2a9c1b7d4e` | Readable identifier derived from the checksum; identical bytes give the same version |
+| `created_at` | `2026-12-02T10:15:30+00:00` | Timezone-aware UTC save time |
+| `git_commit` | 40-hex hash or `null` | Commit of the training code; `null` when git is unavailable. No paths or personal details are recorded |
+
+```python
+from customer_churn_ml.persistence import load_verified_model, verify_artifact
+
+model, metadata = load_verified_model("models/churn_random_forest.joblib")  # artifact saved with a checksum
+print(metadata["model_version"])
+
+verify_artifact("models/churn_random_forest.joblib")  # check only, no unpickling
+```
+
+`load_verified_model` reads the sidecar once and the model bytes once, checks the checksum and `model_version` **before** unpickling, deserializes exactly the verified bytes, and returns the Pipeline together with the metadata snapshot used for the check. `load_model(path, verify=True)` delegates to it. It raises:
+
+- `MissingChecksumError` when `artifact_sha256` is missing or malformed (e.g. a legacy artifact);
+- `ArtifactIntegrityError` (the parent class) when the sidecar is not a JSON object, `model_version` is missing or inconsistent, or the file's checksum does not match;
+- `FileNotFoundError` when the model or sidecar is missing, and `TypeError` when the file is not a sklearn `Pipeline`.
+
+The expected checksum is never rewritten to match an unexpected file. Training reloads its own artifact through the strict path.
+
+**Legacy artifacts** saved before checksums existed still load with `load_model(path)` (default `verify=False`) and `load_metadata(path)`, but the strict path rejects them. There is intentionally no tool that adds a checksum to an existing file; retrain (with `--overwrite` or a new `--model-out`) to give a model an identity.
+
 ### Test and regenerate figures
 
 ```bash
-uv run pytest -q                                                  # 41 tests
+uv run pytest -q                                                  # 78 tests
 uv run --locked --group notebook python docs/make_figures.py      # measured figures in docs/figures/
 ```
 
@@ -154,10 +184,10 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 - **Leakage prevention:** scaler statistics and one-hot categories are learned inside the Pipeline from the training split only, and OOF evaluation refits the whole Pipeline per fold. A test with a shifted, holdout-only distribution checks that the fitted statistics exactly equal those of the training rows.
 - **Training-serving consistency:** cleaning is the first Pipeline step (`FunctionTransformer(clean_features)`), so training and inference share one code path.
 - **Deterministic training:** fixed seeds for the split, CV folds and forest, plus stable tie-breaking in Precision@K. Two runs produce identical predictions and metrics.
-- **Serialization parity:** each training run reloads its saved artifact and fails if any prediction differs.
-- **Metadata:** the `.json` sidecar records hyperparameters, split settings, the K rule, the 40 encoded feature names, holdout and OOF metrics, the dataset SHA-256 and row count, and library versions.
+- **Serialization parity:** each training run reloads its saved artifact through the strict checksum path and fails if any prediction differs.
+- **Metadata:** the `.json` sidecar records hyperparameters, split settings, the K rule, the 40 encoded feature names, holdout and OOF metrics, the dataset SHA-256 and row count, library versions, and the artifact identity (`artifact_sha256`, `model_version`, `created_at`, `git_commit`).
 - **Notebook parity:** the package selects the same holdout rows as the analysis notebook and produces bit-identical holdout predictions.
-- **41 automated tests:** evaluation 15, preprocessing 14, persistence 6, and training integration 6.
+- **78 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 43, and training integration 6.
 
 ## Known limitations
 
@@ -167,12 +197,14 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 - **Holdout was consulted during model selection:** the original notebook compared models on holdout results before selection was moved to out-of-fold evidence, so the holdout is not a completely untouched final test set.
 - **Corrected Precision@K bug:** the original notebook reported holdout Precision@100 = 0.0 because an `(n, 1)` score array was ranked along the wrong axis. This was fixed in the refactor; metrics now reject non-1D input.
 - **Unknown categories:** unseen values are one-hot encoded as all zeros. For single-indicator columns (`drop="if_binary"`, e.g. `gender`) they are indistinguishable from the dropped reference category.
-- **Not jointly atomic:** the model and metadata files are each written atomically, but not together. A crash between the two writes can leave a model without metadata.
+- **Not jointly atomic:** the model and metadata files are each written atomically, but not together. A crash between the two writes can leave a model without metadata, or a new model next to old metadata; the strict loader detects both.
 - **Trusted artifacts only:** joblib files are pickles and can execute code when loaded.
+- **Checksum is not a signature:** it detects corruption, partial copies and model/metadata mismatches, not deliberate tampering. Anyone who can replace the `.joblib` can also edit the `.json`, so a passing check does not make an untrusted artifact safe to load. Authenticity would need a signature or HMAC with a separately held key.
+- **Artifact identity caveats:** `git_commit` does not record uncommitted changes; `model_version` depends on the exact bytes, so a different joblib/pickle or library version can change it for an equivalent model; the 12-character version is for display, compare `artifact_sha256` for identity.
 
 ## Next steps (not implemented yet)
 
-- FastAPI inference service around `load_model` + `positive_class_proba`
+- FastAPI inference service around `load_verified_model` + `positive_class_proba`
 - Request/response validation (e.g. Pydantic schemas for the raw feature columns)
 - API integration tests
 - Docker containerization
