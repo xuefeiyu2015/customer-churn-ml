@@ -4,11 +4,12 @@
 [![scikit-learn](https://img.shields.io/badge/scikit--learn-ML-F7931E?logo=scikitlearn&logoColor=white)](https://scikit-learn.org/)
 [![Jupyter](https://img.shields.io/badge/Jupyter-Notebook-F37626?logo=jupyter&logoColor=white)](https://jupyter.org/)
 [![uv](https://img.shields.io/badge/uv-Package%20Manager-DE5FE9?logo=uv&logoColor=white)](https://docs.astral.sh/uv/)
-[![Tests](https://img.shields.io/badge/Tests-41%20passed-2EA44F?logo=pytest&logoColor=white)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-342%20passed-2EA44F?logo=pytest&logoColor=white)](tests/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Inference%20API-009688?logo=fastapi&logoColor=white)](#run-the-inference-api)
 
 A reproducible machine learning system for customer churn risk ranking under limited outreach capacity.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/xuefeiyu2015/customer-churn-ml/blob/main/notebooks/quickstart.ipynb) &nbsp;📖 [Explore Analysis Notebook](notebooks/churn_analysis.ipynb)
+**Quickstart (package pipeline):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/xuefeiyu2015/customer-churn-ml/blob/main/notebooks/quickstart.ipynb) &nbsp; **Analysis notebook (EDA + model selection):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/xuefeiyu2015/customer-churn-ml/blob/main/notebooks/churn_analysis.ipynb) &nbsp;📖 [View on GitHub](notebooks/churn_analysis.ipynb)
 
 ## Project Overview
 
@@ -90,12 +91,18 @@ No feature-importance chart is included: the analysis did not study feature attr
 | `evaluation.py` | Pure metrics: `compute_k`, `precision_at_k`, `lift_at_k`, `positive_class_proba`, `compute_metrics`. Non-1D scores are rejected. | Training |
 | `persistence.py` | `save_model`, `load_model`, `load_verified_model`, `verify_artifact` and `load_metadata`: a joblib artifact plus a JSON metadata sidecar with a SHA-256 checksum and content-based `model_version`, overwrite protection and strict integrity checks. | Training and inference |
 | `training.py` | Load → split → fit → evaluate → save → reload and verify. Also provides the command-line entry point. | Training |
+| `api/schemas.py` | Pydantic v2 `ChurnPredictionRequest` / `ChurnPredictionResponse` and the explicit API → model field mapping. Validation only; no feature processing. | Inference API |
+| `api/service.py` | `ChurnInferenceService`: holds the verified Pipeline in memory and scores one request via `positive_class_proba`. | Inference API |
+| `api/main.py` | FastAPI app (`create_app`, `app`): loads the model at startup and serves `/predict`, `/health`, `/ready`, `/model_version`. | Inference API |
 
 **Why persist the whole Pipeline?** Cleaning, encoding, scaling and the model are saved as one sklearn `Pipeline`, so inference takes the same raw customer rows as training and applies identical transformations. This avoids training-serving skew.
 
 ## Getting started
 
-**Colab:** use the badge at the top. The [quickstart notebook](notebooks/quickstart.ipynb) clones the repo, installs locked dependencies with uv, downloads and checksum-verifies the dataset, trains, shows the metrics, and scores raw customers. All model code runs from the package.
+**Colab:** two notebooks run in Colab without any setup:
+
+- [Quickstart](https://colab.research.google.com/github/xuefeiyu2015/customer-churn-ml/blob/main/notebooks/quickstart.ipynb) ([source](notebooks/quickstart.ipynb)): clones the repo, installs locked dependencies with uv, downloads and checksum-verifies the dataset, trains, shows the metrics, and scores raw customers. All model code runs from the package.
+- [Analysis notebook](https://colab.research.google.com/github/xuefeiyu2015/customer-churn-ml/blob/main/notebooks/churn_analysis.ipynb) ([source](notebooks/churn_analysis.ipynb)): the full EDA and model-selection workflow. It downloads the dataset with `wget` into `data/` (checksum-verified) if it is missing, then runs top to bottom using only pandas, NumPy, matplotlib and scikit-learn (about 2 minutes).
 
 **Local** (Python 3.13, [uv](https://docs.astral.sh/uv/)):
 
@@ -172,10 +179,63 @@ The expected checksum is never rewritten to match an unexpected file. Training r
 
 **Legacy artifacts** saved before checksums existed still load with `load_model(path)` (default `verify=False`) and `load_metadata(path)`, but the strict path rejects them. There is intentionally no tool that adds a checksum to an existing file; retrain (with `--overwrite` or a new `--model-out`) to give a model an identity.
 
+### API schema contract
+
+*Status: implemented and served by the FastAPI app below.*
+
+`ChurnPredictionRequest` (`customer_churn_ml.api.schemas`) is the strict external contract for one customer:
+
+- **19 required snake_case fields** (`gender`, `senior_citizen`, …, `monthly_charges`, `total_charges`). Extra fields, including `customerID`, `Churn` and the original CSV names such as `SeniorCitizen`, are rejected.
+- **Categoricals:** exact values only, e.g. `"Fiber optic"`, `"No internet service"`, `"Bank transfer (automatic)"`. Wrong capitalization, extra whitespace and unknown values are rejected, not normalized.
+- **Numbers:** `senior_citizen` is the integer 0 or 1; `tenure` is a non-negative integer; `monthly_charges` and `total_charges` are finite, non-negative JSON numbers. Numeric strings, booleans, fractional `tenure`, NaN and ±Infinity are rejected.
+- **`total_charges`** must be present but may be `null`, only when `tenure` is 0.
+
+`request.to_model_input()` returns exactly the 19 original model columns (`gender`, `SeniorCitizen`, …, `TotalCharges`) with raw values and `None` preserved. Cleaning, imputation (null `TotalCharges` → 0), encoding and scaling remain in the fitted Pipeline.
+
+`ChurnPredictionResponse` has `churn_risk_score` (finite, in [0, 1]), non-empty `model_version` and `request_id`, and `warnings` (defaults to an empty list). The score is an uncalibrated ranking score, not a calibrated or 30-day churn probability.
+
+### Run the inference API
+
+```bash
+uv run uvicorn customer_churn_ml.api.main:app            # http://127.0.0.1:8000, Swagger UI at /docs
+CHURN_MODEL_PATH=/path/to/model.joblib uv run uvicorn customer_churn_ml.api.main:app
+```
+
+Run from the repository root: the default model path is `models/churn_random_forest.joblib`, relative to the working directory. At startup the model is loaded **once** with `load_verified_model`. If the artifact is missing, corrupted or fails strict verification (including legacy artifacts without a checksum), the server refuses to start; there is no fallback to unverified loading.
+
+| Endpoint | Behaviour |
+|---|---|
+| `POST /predict` | 200 with a `ChurnPredictionResponse`; 422 for invalid input (no inference is run); 503 if no model is loaded; 500 `{"detail": "Prediction failed", "request_id": ...}` for unexpected inference errors (no internal details) |
+| `GET /health` | 200 `{"status": "ok"}` while the process is running |
+| `GET /ready` | 200 with the loaded `model_version` when a model is loaded, otherwise 503 |
+| `GET /model_version` | 200 `{"model_version": ...}` for the model in memory, otherwise 503 |
+
+Example request:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" -d '{
+  "gender": "Female", "senior_citizen": 0, "partner": "Yes", "dependents": "No",
+  "tenure": 2, "phone_service": "Yes", "multiple_lines": "No",
+  "internet_service": "Fiber optic", "online_security": "No", "online_backup": "No",
+  "device_protection": "No", "tech_support": "No", "streaming_tv": "Yes",
+  "streaming_movies": "Yes", "contract": "Month-to-month", "paperless_billing": "Yes",
+  "payment_method": "Electronic check", "monthly_charges": 95.5, "total_charges": 191.0
+}'
+```
+
+```json
+{"churn_risk_score": 0.744, "model_version": "sha256-c80eefe58b25",
+ "request_id": "e84b60d8-0521-4d18-a65b-ab6d76519a98", "warnings": []}
+```
+
+The score is an uncalibrated ranking score, not a churn probability. A request with `"tenure": 0, "total_charges": null` succeeds with a warning that the Pipeline treats the missing total as 0. Validation errors (422) list each field's location, message and type, without echoing the submitted values.
+
+Each prediction logs its request ID, model version, duration and success or failure (standard `logging`); customer features are never logged.
+
 ### Test and regenerate figures
 
 ```bash
-uv run pytest -q                                                  # 78 tests
+uv run pytest -q                                                  # 342 tests
 uv run --locked --group notebook python docs/make_figures.py      # measured figures in docs/figures/
 ```
 
@@ -187,7 +247,7 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 - **Serialization parity:** each training run reloads its saved artifact through the strict checksum path and fails if any prediction differs.
 - **Metadata:** the `.json` sidecar records hyperparameters, split settings, the K rule, the 40 encoded feature names, holdout and OOF metrics, the dataset SHA-256 and row count, library versions, and the artifact identity (`artifact_sha256`, `model_version`, `created_at`, `git_commit`).
 - **Notebook parity:** the package selects the same holdout rows as the analysis notebook and produces bit-identical holdout predictions.
-- **78 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 43, and training integration 6.
+- **319 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 43, training integration 6, API schemas 241 (mostly parametrized cases), and API service/endpoints 23.
 
 ## Known limitations
 
@@ -201,12 +261,10 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 - **Trusted artifacts only:** joblib files are pickles and can execute code when loaded.
 - **Checksum is not a signature:** it detects corruption, partial copies and model/metadata mismatches, not deliberate tampering. Anyone who can replace the `.joblib` can also edit the `.json`, so a passing check does not make an untrusted artifact safe to load. Authenticity would need a signature or HMAC with a separately held key.
 - **Artifact identity caveats:** `git_commit` does not record uncommitted changes; `model_version` depends on the exact bytes, so a different joblib/pickle or library version can change it for an equivalent model; the 12-character version is for display, compare `artifact_sha256` for identity.
+- **API is a local MVP:** one customer per request, no authentication, rate limiting, batching or monitoring beyond logs; restart the server to load a new model.
 
 ## Next steps (not implemented yet)
 
-- FastAPI inference service around `load_verified_model` + `positive_class_proba`
-- Request/response validation (e.g. Pydantic schemas for the raw feature columns)
-- API integration tests
 - Docker containerization
 
 ## Repository layout
@@ -219,7 +277,8 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 ├── models/                         # trained artifacts (*.joblib git-ignored)
 ├── notebooks/
 │   ├── quickstart.ipynb            # Colab-ready end-to-end demo using the package
-│   └── churn_analysis.ipynb        # EDA and model-selection record
+│   └── churn_analysis.ipynb        # EDA and model-selection record (Colab-ready, downloads data)
 ├── src/customer_churn_ml/          # preprocessing, evaluation, persistence, training
-└── tests/                          # 41 pytest tests
+│   └── api/                        # schemas.py, service.py, main.py (FastAPI)
+└── tests/                          # 342 pytest tests
 ```
