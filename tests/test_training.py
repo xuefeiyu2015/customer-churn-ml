@@ -7,7 +7,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
-from customer_churn_ml.persistence import load_metadata, load_model
+from customer_churn_ml.persistence import load_metadata, load_model, verify_artifact
 from customer_churn_ml.preprocessing import FE_NUMERIC, clean_features
 from customer_churn_ml.training import (
     RF_PARAMS,
@@ -132,6 +132,7 @@ def test_save_load_parity_and_metadata(result, csv_path):
 
     saved = load_metadata(result.model_path)["metadata"]
     assert saved == result.metadata
+    assert verify_artifact(result.model_path)["model_version"].startswith("sha256-")
     assert saved["holdout_metrics"] == result.holdout_metrics
     assert saved["split"]["n_test"] == len(result.test_index)
 
