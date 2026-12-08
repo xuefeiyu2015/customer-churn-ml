@@ -112,7 +112,7 @@ def test_repeated_predictions_reuse_loaded_model(model_path, monkeypatch):
     loads = []
     real_load = service_module.load_verified_model
     monkeypatch.setattr(service_module, "load_verified_model",
-                        lambda p: loads.append(p) or real_load(p))
+                        lambda p, **kw: loads.append(p) or real_load(p, **kw))
 
     with TestClient(create_app(model_path)) as client:
         model = client.app.state.service.model

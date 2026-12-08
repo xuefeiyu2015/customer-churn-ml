@@ -89,11 +89,12 @@ No feature-importance chart is included: the analysis did not study feature attr
 |---|---|---|
 | `preprocessing.py` | `clean_features`: raw CSV-style rows → validated features (normalization, TotalCharges rule, Yes/No → 1/0; drops `customerID`/`Churn`). `prepare_target`: target → 0/1. `build_preprocessor`: one-hot + scaling `ColumnTransformer` (40 features). | Training and inference |
 | `evaluation.py` | Pure metrics: `compute_k`, `precision_at_k`, `lift_at_k`, `positive_class_proba`, `compute_metrics`. Non-1D scores are rejected. | Training |
-| `persistence.py` | `save_model`, `load_model`, `load_verified_model`, `verify_artifact` and `load_metadata`: a joblib artifact plus a JSON metadata sidecar with a SHA-256 checksum and content-based `model_version`, overwrite protection and strict integrity checks. | Training and inference |
+| `persistence.py` | `save_model`, `load_model`, `load_verified_model`, `verify_artifact` and `load_metadata`: a joblib artifact plus a JSON metadata sidecar with a SHA-256 checksum and content-based `model_version`, overwrite protection and strict integrity checks (optionally pinned to a trusted, independently configured checksum). | Training and inference |
+| `artifact_store.py` | Downloads a model and its sidecar from Google Cloud Storage into a temporary directory (official SDK, Application Default Credentials, bounded SDK retries). Retrieval only; verification stays in `persistence.py`. | Inference API |
 | `training.py` | Load → split → fit → evaluate → save → reload and verify. Also provides the command-line entry point. | Training |
 | `api/schemas.py` | Pydantic v2 `ChurnPredictionRequest` / `ChurnPredictionResponse` and the explicit API → model field mapping. Validation only; no feature processing. | Inference API |
 | `api/service.py` | `ChurnInferenceService`: holds the verified Pipeline in memory and scores one request via `positive_class_proba`. | Inference API |
-| `api/main.py` | FastAPI app (`create_app`, `app`): loads the model at startup and serves `/predict`, `/health`, `/ready`, `/model_version`. | Inference API |
+| `api/main.py` | FastAPI app (`create_app`, `app`): resolves the model source (local or GCS), loads the model at startup and serves `/predict`, `/health`, `/ready`, `/model_version`. | Inference API |
 
 **Why persist the whole Pipeline?** Cleaning, encoding, scaling and the model are saved as one sklearn `Pipeline`, so inference takes the same raw customer rows as training and applies identical transformations. This avoids training-serving skew.
 
@@ -203,6 +204,55 @@ CHURN_MODEL_PATH=/path/to/model.joblib uv run uvicorn customer_churn_ml.api.main
 
 Run from the repository root: the default model path is `models/churn_random_forest.joblib`, relative to the working directory. At startup the model is loaded **once** with `load_verified_model`. If the artifact is missing, corrupted or fails strict verification (including legacy artifacts without a checksum), the server refuses to start; there is no fallback to unverified loading.
 
+#### Model source configuration
+
+| Variable | Used in | Meaning |
+|---|---|---|
+| `CHURN_MODEL_SOURCE` | both | `local` (default) or `gcs`. Any other value (including `GCS` or an empty string) stops startup. |
+| `CHURN_MODEL_PATH` | local | Path to the `.joblib` file; the `.json` sidecar must sit next to it. Default `models/churn_random_forest.joblib`. **Ignored in gcs mode**, so the Docker image's default (`/app/models/churn_random_forest.joblib`) does not interfere. |
+| `CHURN_MODEL_URI` | gcs (required) | `gs://bucket/path/model.joblib`. The sidecar is the object with the same name ending in `.json` (`gs://bucket/path/model.json`). |
+| `CHURN_EXPECTED_SHA256` | gcs (required), local (optional) | Full lowercase 64-character SHA-256 of the `.joblib`: the `artifact_sha256` in the sidecar written by `save_model`. Not the 12-character `model_version`. |
+
+Precedence: `create_app(model_path=...)` always loads that local file and reads none of these variables (used by tests). Otherwise `CHURN_MODEL_SOURCE` decides, and the configuration is validated before any file or network access. The service never falls back from one source to the other: a GCS failure does not load a local file, and vice versa.
+
+#### Loading the model from Google Cloud Storage
+
+```bash
+CHURN_MODEL_SOURCE=gcs \
+CHURN_MODEL_URI=gs://my-bucket/churn/2026-12-01/churn_random_forest.joblib \
+CHURN_EXPECTED_SHA256=<artifact_sha256 from the model's .json sidecar> \
+uv run uvicorn customer_churn_ml.api.main:app
+```
+
+Upload both files written by `save_model` (`.joblib` and `.json`) side by side. Take the expected checksum from the sidecar you produced (`jq -r .artifact_sha256 model.json`) and keep it in deployment configuration (e.g. a Cloud Run environment variable), not next to the artifact.
+
+Startup in gcs mode:
+
+1. Validate the configuration (source, URI, checksum format). Errors stop startup before any network request.
+2. Download the model and the sidecar into a fresh temporary directory.
+3. `load_verified_model(path, expected_sha256=...)`: the sidecar's `artifact_sha256` must equal `CHURN_EXPECTED_SHA256`, `model_version` must match it, and the downloaded bytes must hash to it. All of this happens before `joblib.load`, which then deserializes exactly the verified bytes.
+4. Delete the temporary directory, then publish the service (`/ready` → 200). On any error the directory is also deleted, and startup fails.
+
+The model is downloaded once per process; predictions never touch GCS. A new model needs a new `CHURN_MODEL_URI`/`CHURN_EXPECTED_SHA256` and a restart (a new Cloud Run revision).
+
+**Authentication** uses [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials); no key files are read by the code and none should be baked into the image.
+
+- **Cloud Run:** attach a dedicated service account to the service and grant it `roles/storage.objectViewer` on the model bucket only (read objects, no write).
+- **Locally:** `gcloud auth application-default login`, as a user with read access to the bucket.
+
+**Retries and timeouts** (per object, done by the SDK; the application adds no retry loop):
+
+- Transient errors are retried: 408, 429, 500, 502, 503, 504, connection errors and request timeouts.
+- Backoff is exponential with full jitter: a random sleep in [0, 1], [0, 2], [0, 4] seconds, then [0, 8] seconds for each later retry.
+- Retries stop when the next sleep would pass a **30 s budget**. The last error is raised, wrapped in `google.api_core.exceptions.RetryError`.
+- Each HTTP attempt has a 5 s connect and a 15 s read timeout. The read timeout is the longest wait for the next bytes, not a limit on the whole download.
+- An attempt already in progress is not cut off at 30 s. The worst case per object is therefore about 30 s plus one attempt, and twice that for the model plus its sidecar.
+- Credential lookup is not covered by this budget.
+
+The following fail immediately, without retries: missing objects (404, a deployment error), permission errors (401/403), invalid configuration and integrity failures. The SDK's own CRC32C/MD5 check rejects corrupted or truncated downloads; the SHA-256 check rejects anything else.
+
+**SDK note:** `google-cloud-storage` 3.x may also send a background bucket-metadata request (`storage.buckets.get`) to label its tracing spans. With only `objectViewer` that request gets a 403. The SDK ignores the 403 (debug log only), and it does not affect startup. Set `DISABLE_GCS_PYTHON_CLIENT_OTEL_BUCKET_METADATA=true` to turn the request off.
+
 | Endpoint | Behaviour |
 |---|---|
 | `POST /predict` | 200 with a `ChurnPredictionResponse`; 422 for invalid input (no inference is run); 503 if no model is loaded; 500 `{"detail": "Prediction failed", "request_id": ...}` for unexpected inference errors (no internal details) |
@@ -235,7 +285,7 @@ Each prediction logs its request ID, model version, duration and success or fail
 ### Test and regenerate figures
 
 ```bash
-uv run pytest -q                                                  # 342 tests
+uv run pytest -q                                                  # 409 tests, no cloud access needed
 uv run --locked --group notebook python docs/make_figures.py      # measured figures in docs/figures/
 ```
 
@@ -247,7 +297,7 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 - **Serialization parity:** each training run reloads its saved artifact through the strict checksum path and fails if any prediction differs.
 - **Metadata:** the `.json` sidecar records hyperparameters, split settings, the K rule, the 40 encoded feature names, holdout and OOF metrics, the dataset SHA-256 and row count, library versions, and the artifact identity (`artifact_sha256`, `model_version`, `created_at`, `git_commit`).
 - **Notebook parity:** the package selects the same holdout rows as the analysis notebook and produces bit-identical holdout predictions.
-- **319 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 43, training integration 6, API schemas 241 (mostly parametrized cases), and API service/endpoints 23.
+- **409 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 54, training integration 6, API schemas 241 (mostly parametrized cases), API service/endpoints 23, and GCS model source 56. The GCS tests use an in-memory fake client, plus the real SDK against a throwaway server on 127.0.0.1 with a fake retry clock. They need no credentials or network.
 
 ## Known limitations
 
@@ -259,9 +309,10 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 - **Unknown categories:** unseen values are one-hot encoded as all zeros. For single-indicator columns (`drop="if_binary"`, e.g. `gender`) they are indistinguishable from the dropped reference category.
 - **Not jointly atomic:** the model and metadata files are each written atomically, but not together. A crash between the two writes can leave a model without metadata, or a new model next to old metadata; the strict loader detects both.
 - **Trusted artifacts only:** joblib files are pickles and can execute code when loaded.
-- **Checksum is not a signature:** it detects corruption, partial copies and model/metadata mismatches, not deliberate tampering. Anyone who can replace the `.joblib` can also edit the `.json`, so a passing check does not make an untrusted artifact safe to load. Authenticity would need a signature or HMAC with a separately held key.
+- **Checksum is not a signature:** the sidecar checksum alone detects corruption, partial copies and model/metadata mismatches, not deliberate tampering. Anyone who can replace the `.joblib` can also edit the `.json`. `CHURN_EXPECTED_SHA256` closes that gap only as far as the deployment configuration is better protected than the bucket. Whoever can change the service's environment variables can still point it at any model. A signature or HMAC with a separately held key would be needed for real authenticity.
+- **GCS retrieval:** the model and sidecar are read as two separate objects, so an upload that is caught halfway fails verification and stops startup, rather than being retried. Startup time grows with the retry budget (see above). There is no local cache, so every cold start downloads the model again.
 - **Artifact identity caveats:** `git_commit` does not record uncommitted changes; `model_version` depends on the exact bytes, so a different joblib/pickle or library version can change it for an equivalent model; the 12-character version is for display, compare `artifact_sha256` for identity.
-- **API is a local MVP:** one customer per request, no authentication, rate limiting, batching or monitoring beyond logs; restart the server to load a new model.
+- **API is an MVP:** one customer per request, no authentication, rate limiting, batching or monitoring beyond logs; restart the server to load a new model.
 
 ## Next steps (not implemented yet)
 
@@ -278,7 +329,7 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 ├── notebooks/
 │   ├── quickstart.ipynb            # Colab-ready end-to-end demo using the package
 │   └── churn_analysis.ipynb        # EDA and model-selection record (Colab-ready, downloads data)
-├── src/customer_churn_ml/          # preprocessing, evaluation, persistence, training
+├── src/customer_churn_ml/          # preprocessing, evaluation, persistence, training, artifact_store (GCS)
 │   └── api/                        # schemas.py, service.py, main.py (FastAPI)
-└── tests/                          # 342 pytest tests
+└── tests/                          # 409 pytest tests
 ```

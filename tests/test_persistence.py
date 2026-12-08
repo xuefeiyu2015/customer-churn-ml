@@ -419,3 +419,59 @@ def test_legacy_artifact_rejected_by_load_verified_model(tmp_path, fitted, no_un
                                       ("artifact_sha256", "model_version", "created_at", "git_commit")])
     with pytest.raises(MissingChecksumError, match="legacy"):
         load_verified_model(path)
+
+
+# ---------------------------------------------------------------- trusted expected checksum
+
+
+def test_trusted_checksum_match_loads_same_snapshot(tmp_path, raw, fitted):
+    path, _ = save_model(fitted, tmp_path / "model.joblib")
+    trusted = load_metadata(path)["artifact_sha256"]
+
+    pipeline, sidecar = load_verified_model(path, expected_sha256=trusted)
+
+    assert sidecar == load_metadata(path)
+    np.testing.assert_array_equal(pipeline.predict_proba(raw), fitted.predict_proba(raw))
+
+
+@pytest.mark.parametrize("bad", ["", "ABC", "A" * 64, "g" * 64, "a" * 63, " " + "a" * 64, 123],
+                         ids=["empty", "short", "uppercase", "non-hex", "63-chars", "whitespace", "int"])
+def test_malformed_trusted_checksum_rejected_before_reading_files(tmp_path, bad):
+    with pytest.raises(ValueError, match="SHA-256"):
+        load_verified_model(tmp_path / "does-not-exist.joblib", expected_sha256=bad)
+
+
+def test_replacement_model_with_matching_sidecar_rejected_by_trusted_checksum(
+    tmp_path, raw, fitted, no_unpickle
+):
+    """A different, validly saved model passes the sidecar check but not the trusted one."""
+    original, _ = save_model(fitted, tmp_path / "original.joblib")
+    trusted = load_metadata(original)["artifact_sha256"]
+    other = make_pipeline().fit(raw, np.random.default_rng(2).integers(0, 2, size=len(raw)))
+    replacement, _ = save_model(other, tmp_path / "replacement.joblib")
+    verify_artifact(replacement)  # self-consistent: model bytes match its own sidecar
+    sidecar_before = metadata_path_for(replacement).read_bytes()
+
+    with pytest.raises(ArtifactIntegrityError, match="trusted expected checksum"):
+        load_verified_model(replacement, expected_sha256=trusted)
+    assert metadata_path_for(replacement).read_bytes() == sidecar_before  # never rewritten
+
+
+def test_sidecar_edited_to_trusted_checksum_but_bytes_differ_rejected(tmp_path, fitted, no_unpickle):
+    """Sidecar claims the trusted checksum, model bytes do not have it."""
+    path, _ = save_model(fitted, tmp_path / "model.joblib")
+    trusted = load_metadata(path)["artifact_sha256"]
+    with open(path, "ab") as f:
+        f.write(b"\x00")
+
+    with pytest.raises(ArtifactIntegrityError, match="Checksum mismatch"):
+        load_verified_model(path, expected_sha256=trusted)
+
+
+def test_trusted_checksum_keeps_model_version_check(tmp_path, fitted, no_unpickle):
+    path, _ = save_model(fitted, tmp_path / "model.joblib")
+    trusted = load_metadata(path)["artifact_sha256"]
+    _rewrite_sidecar(path, lambda s: s.update(model_version="sha256-000000000000"))
+
+    with pytest.raises(ArtifactIntegrityError, match="model_version"):
+        load_verified_model(path, expected_sha256=trusted)

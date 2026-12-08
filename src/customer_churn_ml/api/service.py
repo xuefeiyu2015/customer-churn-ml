@@ -45,9 +45,15 @@ class ChurnInferenceService:
         self.model_version: str = metadata["model_version"]
 
     @classmethod
-    def from_artifact(cls, path: str | Path) -> ChurnInferenceService:
-        """Strictly verify and load the artifact; any integrity problem raises."""
-        model, metadata = load_verified_model(path)
+    def from_artifact(
+        cls, path: str | Path, *, expected_sha256: str | None = None
+    ) -> ChurnInferenceService:
+        """Strictly verify and load the artifact; any integrity problem raises.
+
+        ``expected_sha256`` (optional) pins the artifact to a trusted checksum;
+        see ``load_verified_model``.
+        """
+        model, metadata = load_verified_model(path, expected_sha256=expected_sha256)
         return cls(model, metadata)
 
     def predict(self, request: ChurnPredictionRequest) -> ChurnPredictionResponse:

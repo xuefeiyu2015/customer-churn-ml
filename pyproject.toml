@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.165.0",
+    "google-cloud-storage>=3.18.0",
     "joblib>=1.6.0",
     "numpy>=2.5.4",
     "pandas>=3.1.1",
