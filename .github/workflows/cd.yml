@@ -1,0 +1,413 @@
+# Continuous delivery to Cloud Run (manual release from main only).
+#
+#   test ──► release: build ─► local smoke ─► auth (WIF) ─► push ─► digest
+#                     ─► capture stable ─► deploy candidate (0%, tag) ─► verify tag
+#                     ─► ID token ─► candidate smoke ─► promote 100% ─► verify
+#                     ─► ID token ─► final smoke ─┬─► (failure after promotion) rollback
+#                                                  └─► always: remove tag + verify
+#
+# Production traffic changes only in "Promote candidate" (and "Roll back"). Every
+# failure before promotion leaves traffic on the captured stable revision.
+#
+# Rollback and tag cleanup are BEST-EFFORT: they are later steps on the same runner.
+# Abrupt runner termination, forced cancellation, expired credentials, or a
+# GCP/GitHub outage can stop them from running or completing. Always check the
+# final traffic state; manual recovery (replace <stable> with the revision in the
+# run summary or the "Capture stable production revision" step):
+#   gcloud run services update-traffic churn-api --region us-east1 --to-revisions <stable>=100
+#   gcloud run services update-traffic churn-api --region us-east1 --remove-tags cand-<run_id>-<attempt>
+
+name: CD
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-cloud-run-churn-ml-demo-516822-us-east1-churn-api
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash  # explicit bash = -eo pipefail
+
+env:
+  PROJECT_ID: churn-ml-demo-516822
+  REGION: us-east1
+  SERVICE: churn-api
+  IMAGE_REPO: us-east1-docker.pkg.dev/churn-ml-demo-516822/churn-service/churn-api
+  DEPLOY_SA: churn-deploy-sa@churn-ml-demo-516822.iam.gserviceaccount.com
+  RUNTIME_SA: churn-api-sa@churn-ml-demo-516822.iam.gserviceaccount.com
+  WIF_PROVIDER: projects/486731021486/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+  # Pinned model (configuration, not credentials). Never "latest".
+  CHURN_MODEL_URI: gs://churn-ml-demo-516822-models/churn/sha256-c80eefe58b25/churn_random_forest.joblib
+  CHURN_EXPECTED_SHA256: c80eefe58b256dc9071caadac6ce870c36bdb04464d233af4218b80915dedc6e
+  EXPECTED_MODEL_VERSION: sha256-c80eefe58b25
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Require main branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::CD runs only from refs/heads/main (got $GITHUB_REF)"
+            exit 1
+          fi
+
+      - name: Checkout triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.16"
+
+      - name: Set up Python
+        run: uv python install 3.13.9
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run tests
+        timeout-minutes: 10
+        run: uv run pytest -q
+
+  release:
+    name: Release and deploy
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write  # WIF; only this job can mint Google credentials
+
+    env:
+      LOCAL_IMAGE: churn-api:release-candidate
+      LOCAL_CONTAINER: churn-release-smoke
+      LOCAL_PORT: "8000"
+
+    steps:
+      - name: Require main branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::CD runs only from refs/heads/main (got $GITHUB_REF)"
+            exit 1
+          fi
+
+      - name: Checkout triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.16"
+
+      - name: Set up Python
+        run: uv python install 3.13.9
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      # ------------------------------------------------------------ build and test locally (no cloud credentials yet)
+
+      - name: Build release image (linux/amd64)
+        id: build
+        timeout-minutes: 15
+        run: |
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$LOCAL_IMAGE" .
+          platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$LOCAL_IMAGE")
+          if [ "$platform" != "linux/amd64" ]; then
+            echo "::error::built $platform, expected linux/amd64"; exit 1
+          fi
+          echo "image_id=$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare synthetic model artifact
+        run: |
+          MODEL_DIR="$RUNNER_TEMP/smoke-model"
+          echo "MODEL_DIR=$MODEL_DIR" >> "$GITHUB_ENV"
+          uv run python scripts/docker_smoke_test.py prepare "$MODEL_DIR"
+          chmod -R a+rX "$MODEL_DIR"
+
+      - name: Start local container
+        run: |
+          docker run -d --name "$LOCAL_CONTAINER" \
+            -p "127.0.0.1:${LOCAL_PORT}:8000" \
+            -v "${MODEL_DIR}:/app/models:ro" \
+            -e CHURN_MODEL_PATH=/app/models/smoke_model.joblib \
+            "$LOCAL_IMAGE"
+
+      - name: Local smoke test
+        timeout-minutes: 5
+        run: uv run python scripts/docker_smoke_test.py check "http://127.0.0.1:${LOCAL_PORT}" "$MODEL_DIR" --timeout 60
+
+      - name: Local container logs
+        if: failure()
+        run: docker logs "$LOCAL_CONTAINER" || true
+
+      - name: Remove local container
+        if: always()
+        run: |
+          docker rm -f "$LOCAL_CONTAINER" >/dev/null 2>&1 || true
+          if docker ps -a --format '{{.Names}}' | grep -qx "$LOCAL_CONTAINER"; then
+            echo "::error::local test container $LOCAL_CONTAINER could not be removed"; exit 1
+          fi
+
+      # ------------------------------------------------------------ authenticate (after local testing)
+
+      - name: Authenticate to Google Cloud (WIF)
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SA }}
+          # Writes gha-creds-*.json into the workspace (ignored by .gitignore and
+          # .dockerignore; no build happens after this step; removed in the post step).
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          version: "595.0.0"
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+
+      # ------------------------------------------------------------ publish the tested image (no rebuild)
+
+      - name: Tag and push tested image
+        id: push
+        timeout-minutes: 10
+        env:
+          TESTED_IMAGE_ID: ${{ steps.build.outputs.image_id }}
+        run: |
+          remote="${IMAGE_REPO}:${GITHUB_SHA}"
+          docker tag "$LOCAL_IMAGE" "$remote"
+          if [ "$(docker image inspect --format '{{.Id}}' "$remote")" != "$TESTED_IMAGE_ID" ]; then
+            echo "::error::image to push is not the tested image"; exit 1
+          fi
+          docker push "$remote" | tee "$RUNNER_TEMP/push.log"
+          pushed=$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/push.log" | tail -1 | cut -d' ' -f2)
+          echo "pushed_digest=$pushed" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve and validate image digest
+        id: digest
+        env:
+          PUSHED_DIGEST: ${{ steps.push.outputs.pushed_digest }}
+        run: |
+          registry=$(gcloud artifacts docker images describe "${IMAGE_REPO}:${GITHUB_SHA}" \
+            --format='value(image_summary.digest)')
+          if ! [[ "$registry" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::registry returned no valid digest for ${IMAGE_REPO}:${GITHUB_SHA}"; exit 1
+          fi
+          if [ "$registry" != "$PUSHED_DIGEST" ]; then
+            echo "::error::registry digest $registry != pushed digest '$PUSHED_DIGEST'"; exit 1
+          fi
+          echo "image=${IMAGE_REPO}@${registry}" >> "$GITHUB_OUTPUT"
+          echo "Release image: ${IMAGE_REPO}@${registry}"
+
+      # ------------------------------------------------------------ candidate deployment (0% traffic)
+
+      - name: Capture stable production revision
+        id: stable
+        run: |
+          gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --format=json > "$RUNNER_TEMP/service-before.json"
+          uv run python scripts/cloud_run_traffic.py stable "$RUNNER_TEMP/service-before.json" \
+            | tee -a "$GITHUB_OUTPUT"
+
+      - name: Name candidate revision and tag
+        id: names
+        run: |
+          suffix="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "suffix=$suffix"
+            echo "revision=${SERVICE}-${suffix}"
+            echo "tag=cand-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Deploy candidate revision (no traffic)
+        id: deploy
+        timeout-minutes: 15
+        env:
+          IMAGE: ${{ steps.digest.outputs.image }}
+          SUFFIX: ${{ steps.names.outputs.suffix }}
+          TAG: ${{ steps.names.outputs.tag }}
+        run: |
+          echo "attempted=true" >> "$GITHUB_OUTPUT"  # tag cleanup must run even if deploy fails midway
+          # No --[no-]allow-unauthenticated: the service's IAM policy is left untouched (stays private).
+          gcloud run deploy "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --image "$IMAGE" \
+            --revision-suffix "$SUFFIX" \
+            --tag "$TAG" \
+            --no-traffic \
+            --deploy-health-check \
+            --service-account "$RUNTIME_SA" \
+            --set-env-vars "CHURN_MODEL_SOURCE=gcs,CHURN_MODEL_URI=${CHURN_MODEL_URI},CHURN_EXPECTED_SHA256=${CHURN_EXPECTED_SHA256},DISABLE_GCS_PYTHON_CLIENT_OTEL_BUCKET_METADATA=true" \
+            --port 8000 --cpu 1 --memory 1Gi --concurrency 80 --timeout 300 \
+            --min-instances 0 --max-instances 1 --cpu-throttling --cpu-boost \
+            --quiet
+
+      - name: Verify candidate revision and tag
+        id: candidate
+        env:
+          IMAGE: ${{ steps.digest.outputs.image }}
+          REVISION: ${{ steps.names.outputs.revision }}
+          TAG: ${{ steps.names.outputs.tag }}
+          STABLE: ${{ steps.stable.outputs.stable_revision }}
+        run: |
+          gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --format=json > "$RUNNER_TEMP/service-candidate.json"
+          uv run python scripts/cloud_run_traffic.py candidate "$RUNNER_TEMP/service-candidate.json" \
+            --revision "$REVISION" --tag "$TAG" --image "$IMAGE" | tee -a "$GITHUB_OUTPUT"
+          # Production must still be on the captured stable revision.
+          uv run python scripts/cloud_run_traffic.py promoted "$RUNNER_TEMP/service-candidate.json" \
+            --revision "$STABLE"
+
+      - name: Mint ID token for candidate checks
+        id: candidate_token
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SA }}
+          token_format: id_token
+          id_token_audience: ${{ steps.candidate.outputs.service_url }}  # canonical URL, also for the tag URL
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Smoke test candidate (tag URL)
+        timeout-minutes: 5
+        env:
+          SMOKE_BEARER_TOKEN: ${{ steps.candidate_token.outputs.id_token }}
+          CANDIDATE_URL: ${{ steps.candidate.outputs.candidate_url }}
+        run: |
+          uv run python scripts/docker_smoke_test.py remote "$CANDIDATE_URL" \
+            --expected-model-version "$EXPECTED_MODEL_VERSION" \
+            --token-env SMOKE_BEARER_TOKEN --timeout 120
+
+      # ------------------------------------------------------------ promotion (first production change)
+
+      - name: Promote candidate to 100% traffic
+        id: promote
+        timeout-minutes: 10
+        env:
+          REVISION: ${{ steps.names.outputs.revision }}
+        run: |
+          echo "attempted=true" >> "$GITHUB_OUTPUT"  # enables rollback even if this command fails midway
+          gcloud run services update-traffic "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --to-revisions "${REVISION}=100" --quiet
+          gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --format=json > "$RUNNER_TEMP/service-promoted.json"
+          uv run python scripts/cloud_run_traffic.py promoted "$RUNNER_TEMP/service-promoted.json" \
+            --revision "$REVISION"
+
+      - name: Mint ID token for production checks
+        id: service_token
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SA }}
+          token_format: id_token
+          id_token_audience: ${{ steps.candidate.outputs.service_url }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Smoke test production (service URL)
+        id: final_smoke
+        timeout-minutes: 5
+        env:
+          SMOKE_BEARER_TOKEN: ${{ steps.service_token.outputs.id_token }}
+          SERVICE_URL: ${{ steps.candidate.outputs.service_url }}
+        run: |
+          uv run python scripts/docker_smoke_test.py remote "$SERVICE_URL" \
+            --expected-model-version "$EXPECTED_MODEL_VERSION" \
+            --token-env SMOKE_BEARER_TOKEN --timeout 120
+
+      # ------------------------------------------------------------ failure handling and cleanup
+
+      - name: Diagnostics
+        if: (failure() || cancelled()) && steps.auth.outcome == 'success'
+        run: |
+          gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+            --format='yaml(status.conditions,status.latestCreatedRevisionName,status.latestReadyRevisionName,status.traffic)' \
+            || echo "::warning::could not describe service for diagnostics"
+
+      - name: Roll back to stable revision
+        # Best-effort: also runs on graceful cancellation/timeout, undoing any promotion not confirmed
+        # by the final smoke test. It cannot run if the runner dies, the run is force-cancelled, or
+        # credentials/infrastructure fail; see the manual recovery commands at the top of this file.
+        if: always() && steps.promote.outputs.attempted == 'true' && steps.final_smoke.outcome != 'success'
+        timeout-minutes: 10
+        env:
+          STABLE: ${{ steps.stable.outputs.stable_revision }}
+        run: |
+          echo "::warning::post-promotion failure: restoring 100% traffic to $STABLE"
+          if gcloud run services update-traffic "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+               --to-revisions "${STABLE}=100" --quiet \
+             && gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+               --format=json > "$RUNNER_TEMP/service-rollback.json" \
+             && uv run python scripts/cloud_run_traffic.py promoted "$RUNNER_TEMP/service-rollback.json" \
+               --revision "$STABLE"; then
+            echo "::warning::rolled back: 100% traffic is on $STABLE"
+          else
+            echo "::error::ROLLBACK FAILED: production traffic may not be on $STABLE. Restore manually: gcloud run services update-traffic $SERVICE --region $REGION --to-revisions ${STABLE}=100"
+            exit 1
+          fi
+
+      - name: Remove candidate tag
+        if: always() && steps.deploy.outputs.attempted == 'true'
+        timeout-minutes: 10
+        env:
+          TAG: ${{ steps.names.outputs.tag }}
+        run: |
+          describe() {
+            gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+              --format=json > "$RUNNER_TEMP/service-final.json"
+          }
+          describe
+          if ! uv run python scripts/cloud_run_traffic.py tag-absent "$RUNNER_TEMP/service-final.json" --tag "$TAG" >/dev/null 2>&1; then
+            gcloud run services update-traffic "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
+              --remove-tags "$TAG" --quiet || echo "::error::removing tag $TAG failed"
+            describe
+          fi
+          if ! uv run python scripts/cloud_run_traffic.py tag-absent "$RUNNER_TEMP/service-final.json" --tag "$TAG"; then
+            echo "::error::CLEANUP FAILED: tag $TAG is still on the service. Remove it: gcloud run services update-traffic $SERVICE --region $REGION --remove-tags $TAG"
+            exit 1
+          fi
+
+      - name: Release summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.digest.outputs.image }}
+          STABLE: ${{ steps.stable.outputs.stable_revision }}
+          REVISION: ${{ steps.names.outputs.revision }}
+          PROMOTED: ${{ steps.promote.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Cloud Run release"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Image | \`${IMAGE:-not published}\` |"
+            echo "| Model | \`${EXPECTED_MODEL_VERSION}\` |"
+            echo "| Previous stable revision | \`${STABLE:-unknown}\` |"
+            echo "| Candidate revision | \`${REVISION:-not created}\` |"
+            echo "| Promotion step | ${PROMOTED} |"
+            echo "| Job status | ${JOB_STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"

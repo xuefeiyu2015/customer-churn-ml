@@ -285,9 +285,33 @@ Each prediction logs its request ID, model version, duration and success or fail
 ### Test and regenerate figures
 
 ```bash
-uv run pytest -q                                                  # 409 tests, no cloud access needed
+uv run pytest -q                                                  # 471 tests, no cloud access needed
 uv run --locked --group notebook python docs/make_figures.py      # measured figures in docs/figures/
 ```
+
+### Continuous delivery (Cloud Run)
+
+`.github/workflows/cd.yml` releases to the private Cloud Run service `churn-api` (`us-east1`). It runs only when started by hand (**Actions → CD → Run workflow**) on `main`; everything after that is automatic:
+
+1. Run the full test suite.
+2. Build one `linux/amd64` image and smoke-test it locally with the synthetic model mounted read-only.
+3. Authenticate with Workload Identity Federation as `churn-deploy-sa`. No service account keys are used.
+4. Push that same image as `churn-api:<commit SHA>`, then check that the registry digest equals the pushed digest.
+5. Record the current stable revision. If production traffic is not 100% on one named revision, stop.
+6. Deploy a candidate revision **by digest** with 0% traffic and a temporary tag (`cand-<run id>-<attempt>`), using the pinned GCS model (`sha256-c80eefe58b25`). The candidate keeps the existing runtime service account and resources, including minimum instances = 0 (scale to zero). IAM is left unchanged and the service stays private.
+7. Check that the tag points to exactly the new, ready revision. Then run the authenticated smoke test (`scripts/docker_smoke_test.py remote`) against the tag URL.
+8. Move 100% of traffic to that revision, check the result, and smoke-test the main service URL. If anything after promotion fails, try to move traffic back to the recorded stable revision.
+9. Always remove the temporary tag and confirm it is gone. Old revisions are never deleted.
+
+**Rollback and tag cleanup are best-effort.** They run as later steps on the same runner. If the runner is terminated abruptly, the run is force-cancelled, the short-lived credentials expire, or GCP or GitHub fails, they may not run or finish. A failed rollback or cleanup is reported as `ROLLBACK FAILED` / `CLEANUP FAILED`, but a vanished runner reports nothing. After any failed or cancelled run, check the traffic state and recover by hand if needed (the stable revision is printed by the "Capture stable production revision" step and in the run summary):
+
+```bash
+gcloud run services describe churn-api --region us-east1 --format='yaml(status.traffic)'
+gcloud run services update-traffic churn-api --region us-east1 --to-revisions <stable-revision>=100
+gcloud run services update-traffic churn-api --region us-east1 --remove-tags cand-<run_id>-<attempt>
+```
+
+The smoke tests use short-lived Google-signed ID tokens. Each token is minted right before its test, through the same WIF identity. Its audience is the main service URL, also when calling the tag URL. The token reaches the script through an environment variable, never as a command-line argument.
 
 ## Engineering reliability
 
@@ -297,7 +321,7 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 - **Serialization parity:** each training run reloads its saved artifact through the strict checksum path and fails if any prediction differs.
 - **Metadata:** the `.json` sidecar records hyperparameters, split settings, the K rule, the 40 encoded feature names, holdout and OOF metrics, the dataset SHA-256 and row count, library versions, and the artifact identity (`artifact_sha256`, `model_version`, `created_at`, `git_commit`).
 - **Notebook parity:** the package selects the same holdout rows as the analysis notebook and produces bit-identical holdout predictions.
-- **409 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 54, training integration 6, API schemas 241 (mostly parametrized cases), API service/endpoints 23, and GCS model source 56. The GCS tests use an in-memory fake client, plus the real SDK against a throwaway server on 127.0.0.1 with a fake retry clock. They need no credentials or network.
+- **471 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 54, training integration 6, API schemas 241 (mostly parametrized cases), API service/endpoints 23, GCS model source 56, remote smoke test 35 and Cloud Run traffic checks 27. The GCS tests use an in-memory fake client, plus the real SDK against a throwaway server on 127.0.0.1 with a fake retry clock. They need no credentials or network.
 
 ## Known limitations
 
@@ -331,5 +355,5 @@ uv run --locked --group notebook python docs/make_figures.py      # measured fig
 │   └── churn_analysis.ipynb        # EDA and model-selection record (Colab-ready, downloads data)
 ├── src/customer_churn_ml/          # preprocessing, evaluation, persistence, training, artifact_store (GCS)
 │   └── api/                        # schemas.py, service.py, main.py (FastAPI)
-└── tests/                          # 409 pytest tests
+└── tests/                          # 471 pytest tests
 ```
