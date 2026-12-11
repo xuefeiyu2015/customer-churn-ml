@@ -1,0 +1,32 @@
+
+.git
+.github
+.venv
+.env
+.env.*
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+.DS_Store
+
+data/
+models/
+notebooks/
+tests/
+
+# AI coding assistants
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+AGENTS.md
+.cursor/
+.cursorrules
+.codex/
+.github/copilot-instructions.md
+
+# Generated GCP credentials (google-github-actions/auth)
+gha-creds-*.json

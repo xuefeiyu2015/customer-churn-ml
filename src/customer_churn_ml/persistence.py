@@ -24,6 +24,10 @@ not match. The expected checksum is never rewritten
 to match an unexpected artifact: the only way to get a new checksum is to
 save the model again with ``save_model``.
 
+``load_verified_model(path, expected_sha256=...)`` additionally pins the
+artifact to a checksum configured outside the artifact: the sidecar's
+``artifact_sha256`` and the model bytes must both match it.
+
 Legacy artifacts (saved before checksums existed) have no
 ``artifact_sha256``. ``load_model(path)`` and ``load_metadata(path)`` still
 read them unchanged, but the strict path rejects them with
@@ -105,15 +109,20 @@ def compute_sha256(path: str | Path, chunk_size: int = CHUNK_SIZE) -> str:
     return digest.hexdigest()
 
 
+def validate_sha256(sha256: object) -> str:
+    """Return ``sha256`` if it is a full lowercase hex SHA-256 digest, else raise ``ValueError``."""
+    if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
+        raise ValueError(f"Not a lowercase hex SHA-256 digest: {sha256!r}")
+    return sha256
+
+
 def model_version_from_sha256(sha256: str) -> str:
     """Readable, content-derived identifier, e.g. ``sha256-3f2a9c1b7d4e``.
 
     Identical artifact bytes always give the same version. The full checksum
     stays in ``artifact_sha256``; the short form is for logs and API responses.
     """
-    if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
-        raise ValueError(f"Not a lowercase hex SHA-256 digest: {sha256!r}")
-    return MODEL_VERSION_PREFIX + sha256[:MODEL_VERSION_HEX_CHARS]
+    return MODEL_VERSION_PREFIX + validate_sha256(sha256)[:MODEL_VERSION_HEX_CHARS]
 
 
 def _utc_now_iso() -> str:
@@ -256,7 +265,9 @@ def load_model(path: str | Path, *, verify: bool = False) -> Pipeline:
     return _require_pipeline(joblib.load(model_path), model_path)
 
 
-def load_verified_model(path: str | Path) -> tuple[Pipeline, dict[str, Any]]:
+def load_verified_model(
+    path: str | Path, *, expected_sha256: str | None = None
+) -> tuple[Pipeline, dict[str, Any]]:
     """Strictly verify, then load, a model; return ``(pipeline, metadata)``.
 
     The sidecar is read once and the model file is read once. The checksum
@@ -265,19 +276,37 @@ def load_verified_model(path: str | Path) -> tuple[Pipeline, dict[str, Any]]:
     be swapped between the check and the load. The returned metadata is the
     same snapshot that was used for verification.
 
+    expected_sha256 : optional trusted checksum, configured independently of
+        the artifact (e.g. in deployment config). When given, the sidecar's
+        ``artifact_sha256`` must equal it *and* the model bytes must hash to
+        it. This rejects a replaced model that comes with a matching,
+        regenerated sidecar, which the sidecar check alone cannot detect.
+
     Raises
     ------
+    ValueError : ``expected_sha256`` is not a lowercase hex SHA-256 digest
+        (raised before any file is read).
     FileNotFoundError : the model file or its sidecar is missing.
     MissingChecksumError : no valid ``artifact_sha256`` (e.g. legacy artifact).
     ArtifactIntegrityError : invalid metadata structure, missing/inconsistent
-        ``model_version``, or checksum mismatch.
+        ``model_version``, checksum mismatch, or sidecar checksum differs from
+        ``expected_sha256``.
     TypeError : the verified file does not contain a sklearn Pipeline.
     """
+    if expected_sha256 is not None:
+        validate_sha256(expected_sha256)
     model_path = Path(path)
     if not model_path.is_file():
         raise FileNotFoundError(f"Model file not found: {model_path}")
     sidecar = _read_sidecar_strict(model_path)
     expected = _expected_identity(sidecar, model_path)
+    if expected_sha256 is not None and expected != expected_sha256:
+        raise ArtifactIntegrityError(
+            f"artifact_sha256 in metadata for {model_path} ({expected}) does not match "
+            f"the trusted expected checksum ({expected_sha256})."
+        )
+    # From here ``expected`` equals the trusted checksum (if one was given), so the
+    # byte comparison below verifies the model against both.
     data = model_path.read_bytes()
     _compare_checksum(hashlib.sha256(data).hexdigest(), expected, model_path)
     pipeline = _require_pipeline(joblib.load(io.BytesIO(data)), model_path)

@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        # setup-uv no longer publishes floating major tags, so pin the release.
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.11.16"
+
+      - name: Set up Python
+        run: uv python install 3.13.9
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run tests
+        run: uv run pytest -q
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      IMAGE: churn-service:ci
+      CONTAINER: churn-smoke
+      PORT: "8000"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.11.16"
+
+      - name: Set up Python
+        run: uv python install 3.13.9
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build Docker image
+        run: docker build -t "$IMAGE" .
+
+      # Synthetic model saved with the production save_model (checksum + model_version),
+      # written outside the checkout so it can never be committed.
+      - name: Prepare synthetic model artifact
+        run: |
+          MODEL_DIR="$RUNNER_TEMP/smoke-model"
+          echo "MODEL_DIR=$MODEL_DIR" >> "$GITHUB_ENV"
+          uv run python scripts/docker_smoke_test.py prepare "$MODEL_DIR"
+          chmod -R a+rX "$MODEL_DIR"  # readable even if the image later runs as non-root
+
+      - name: Start container
+        run: |
+          docker run -d --name "$CONTAINER" \
+            -p "127.0.0.1:${PORT}:8000" \
+            -v "${MODEL_DIR}:/app/models:ro" \
+            -e CHURN_MODEL_PATH=/app/models/smoke_model.joblib \
+            "$IMAGE"
+
+      - name: Smoke test running container
+        run: uv run python scripts/docker_smoke_test.py check "http://127.0.0.1:${PORT}" "$MODEL_DIR" --timeout 60
+
+      - name: Show container logs
+        if: failure()
+        run: |
+          docker ps -a --filter "name=${CONTAINER}"
+          docker logs "$CONTAINER" || true
+
+      - name: Remove container
+        if: always()
+        run: docker rm -f "$CONTAINER" || true
