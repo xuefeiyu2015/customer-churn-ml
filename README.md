@@ -285,7 +285,7 @@ Each prediction logs its request ID, model version, duration and success or fail
 ### Test and regenerate figures
 
 ```bash
-uv run pytest -q                                                  # 471 tests, no cloud access needed
+uv run pytest -q                                                  # 475 tests, no cloud access needed
 uv run --locked --group notebook python docs/make_figures.py      # measured figures in docs/figures/
 ```
 
@@ -321,7 +321,7 @@ The smoke tests use short-lived Google-signed ID tokens. Each token is minted ri
 - **Serialization parity:** each training run reloads its saved artifact through the strict checksum path and fails if any prediction differs.
 - **Metadata:** the `.json` sidecar records hyperparameters, split settings, the K rule, the 40 encoded feature names, holdout and OOF metrics, the dataset SHA-256 and row count, library versions, and the artifact identity (`artifact_sha256`, `model_version`, `created_at`, `git_commit`).
 - **Notebook parity:** the package selects the same holdout rows as the analysis notebook and produces bit-identical holdout predictions.
-- **471 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 54, training integration 6, API schemas 241 (mostly parametrized cases), API service/endpoints 23, GCS model source 56, remote smoke test 35 and Cloud Run traffic checks 27. The GCS tests use an in-memory fake client, plus the real SDK against a throwaway server on 127.0.0.1 with a fake retry clock. They need no credentials or network.
+- **475 automated tests:** evaluation 15, preprocessing 14, persistence and artifact integrity 54, training integration 6, API schemas 241 (mostly parametrized cases), API service/endpoints 27, GCS model source 56, remote smoke test 35 and Cloud Run traffic checks 27. The GCS tests use an in-memory fake client, plus the real SDK against a throwaway server on 127.0.0.1 with a fake retry clock. They need no credentials or network.
 
 ## Known limitations
 
@@ -355,5 +355,5 @@ The smoke tests use short-lived Google-signed ID tokens. Each token is minted ri
 │   └── churn_analysis.ipynb        # EDA and model-selection record (Colab-ready, downloads data)
 ├── src/customer_churn_ml/          # preprocessing, evaluation, persistence, training, artifact_store (GCS)
 │   └── api/                        # schemas.py, service.py, main.py (FastAPI)
-└── tests/                          # 471 pytest tests
+└── tests/                          # 475 pytest tests
 ```
