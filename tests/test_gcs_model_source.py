@@ -105,12 +105,6 @@ def other_saved(tmp_path_factory):
     return path
 
 
-@pytest.fixture(autouse=True)
-def clean_env(monkeypatch):
-    for name in (MODEL_SOURCE_ENV, MODEL_PATH_ENV, MODEL_URI_ENV, EXPECTED_SHA256_ENV):
-        monkeypatch.delenv(name, raising=False)
-
-
 @pytest.fixture()
 def gcs(monkeypatch, saved):
     """Fake GCS holding ``saved``; installed as ``storage.Client`` (counts client creations)."""

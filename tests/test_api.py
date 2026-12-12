@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import uuid
 
 import pandas as pd
@@ -197,6 +198,21 @@ def test_model_path_from_environment(model_path, monkeypatch):
 
 
 # ---------------------------------------------------------------- failures and logging
+
+
+@pytest.mark.parametrize("name", ["CHURN_MODEL_SOURCE", "CHURN_MODEL_URI", "CHURN_EXPECTED_SHA256"])
+def test_model_config_env_is_isolated_per_test(name):
+    """Regression (CD run #1): parent-environment model config must not leak into tests."""
+    assert name not in os.environ
+
+
+def test_local_model_rejected_under_wrong_trusted_checksum(model_path, monkeypatch):
+    """A deliberately wrong CHURN_EXPECTED_SHA256 must still block startup."""
+    monkeypatch.setenv(MODEL_PATH_ENV, str(model_path))
+    monkeypatch.setenv("CHURN_EXPECTED_SHA256", "0" * 64)
+    with pytest.raises(ArtifactIntegrityError, match="trusted expected checksum"):
+        with TestClient(create_app()):
+            pass
 
 
 def test_unexpected_inference_error_returns_500_without_details(client, monkeypatch, caplog):

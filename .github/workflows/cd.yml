@@ -41,10 +41,9 @@ env:
   DEPLOY_SA: churn-deploy-sa@churn-ml-demo-516822.iam.gserviceaccount.com
   RUNTIME_SA: churn-api-sa@churn-ml-demo-516822.iam.gserviceaccount.com
   WIF_PROVIDER: projects/486731021486/locations/global/workloadIdentityPools/github-pool/providers/github-provider
-  # Pinned model (configuration, not credentials). Never "latest".
-  CHURN_MODEL_URI: gs://churn-ml-demo-516822-models/churn/sha256-c80eefe58b25/churn_random_forest.joblib
-  CHURN_EXPECTED_SHA256: c80eefe58b256dc9071caadac6ce870c36bdb04464d233af4218b80915dedc6e
-  EXPECTED_MODEL_VERSION: sha256-c80eefe58b25
+  # The pinned production model is deliberately NOT set here: CHURN_* variables are read by the
+  # app, so a workflow-level value would leak into pytest and the local synthetic-model smoke test.
+  # It is set only on the "Deploy candidate revision" step, which passes it to Cloud Run.
 
 jobs:
   test:
@@ -246,7 +245,17 @@ jobs:
           IMAGE: ${{ steps.digest.outputs.image }}
           SUFFIX: ${{ steps.names.outputs.suffix }}
           TAG: ${{ steps.names.outputs.tag }}
+          # Pinned production model (configuration, not credentials). Never "latest". Scoped to this
+          # step only; later steps get the expected version from this step's outputs.
+          CHURN_MODEL_URI: gs://churn-ml-demo-516822-models/churn/sha256-c80eefe58b25/churn_random_forest.joblib
+          CHURN_EXPECTED_SHA256: c80eefe58b256dc9071caadac6ce870c36bdb04464d233af4218b80915dedc6e
+          EXPECTED_MODEL_VERSION: sha256-c80eefe58b25
         run: |
+          if [[ "$EXPECTED_MODEL_VERSION" != "sha256-${CHURN_EXPECTED_SHA256:0:12}" ]]; then
+            echo "::error::EXPECTED_MODEL_VERSION does not match CHURN_EXPECTED_SHA256"
+            exit 1
+          fi
+          echo "model_version=$EXPECTED_MODEL_VERSION" >> "$GITHUB_OUTPUT"
           echo "attempted=true" >> "$GITHUB_OUTPUT"  # tag cleanup must run even if deploy fails midway
           # No --[no-]allow-unauthenticated: the service's IAM policy is left untouched (stays private).
           gcloud run deploy "$SERVICE" --project "$PROJECT_ID" --region "$REGION" \
@@ -294,6 +303,7 @@ jobs:
         env:
           SMOKE_BEARER_TOKEN: ${{ steps.candidate_token.outputs.id_token }}
           CANDIDATE_URL: ${{ steps.candidate.outputs.candidate_url }}
+          EXPECTED_MODEL_VERSION: ${{ steps.deploy.outputs.model_version }}
         run: |
           uv run python scripts/docker_smoke_test.py remote "$CANDIDATE_URL" \
             --expected-model-version "$EXPECTED_MODEL_VERSION" \
@@ -333,6 +343,7 @@ jobs:
         env:
           SMOKE_BEARER_TOKEN: ${{ steps.service_token.outputs.id_token }}
           SERVICE_URL: ${{ steps.candidate.outputs.service_url }}
+          EXPECTED_MODEL_VERSION: ${{ steps.deploy.outputs.model_version }}
         run: |
           uv run python scripts/docker_smoke_test.py remote "$SERVICE_URL" \
             --expected-model-version "$EXPECTED_MODEL_VERSION" \
@@ -398,6 +409,7 @@ jobs:
           REVISION: ${{ steps.names.outputs.revision }}
           PROMOTED: ${{ steps.promote.outcome }}
           JOB_STATUS: ${{ job.status }}
+          MODEL_VERSION: ${{ steps.deploy.outputs.model_version }}
         run: |
           {
             echo "### Cloud Run release"
@@ -405,7 +417,7 @@ jobs:
             echo "|---|---|"
             echo "| Commit | \`${GITHUB_SHA}\` |"
             echo "| Image | \`${IMAGE:-not published}\` |"
-            echo "| Model | \`${EXPECTED_MODEL_VERSION}\` |"
+            echo "| Model | \`${MODEL_VERSION:-not deployed}\` |"
             echo "| Previous stable revision | \`${STABLE:-unknown}\` |"
             echo "| Candidate revision | \`${REVISION:-not created}\` |"
             echo "| Promotion step | ${PROMOTED} |"
