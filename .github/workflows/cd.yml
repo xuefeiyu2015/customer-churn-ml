@@ -21,6 +21,12 @@ name: CD
 
 on:
   workflow_dispatch:
+    inputs:
+      inject_candidate_smoke_failure:
+        description: "TEST ONLY: fail the candidate smoke test with a wrong expected model version (never promotes)"
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
@@ -304,15 +310,43 @@ jobs:
           SMOKE_BEARER_TOKEN: ${{ steps.candidate_token.outputs.id_token }}
           CANDIDATE_URL: ${{ steps.candidate.outputs.candidate_url }}
           EXPECTED_MODEL_VERSION: ${{ steps.deploy.outputs.model_version }}
+          INJECT_FAILURE: ${{ inputs.inject_candidate_smoke_failure }}
         run: |
+          # Failure injection (manual input, default false) changes only what this test EXPECTS.
+          # The candidate itself is deployed normally with the pinned model and checksum.
+          expected="$EXPECTED_MODEL_VERSION"
+          if [[ "$INJECT_FAILURE" == "true" ]]; then
+            expected="sha256-000000000000"  # well-formed, so it fails on mismatch, not on format
+            if [[ "$expected" == "$EXPECTED_MODEL_VERSION" ]]; then
+              echo "::error::injected version equals the real model version"
+              exit 1
+            fi
+            echo "::warning::FAILURE INJECTION: candidate smoke test expects $expected; promotion is disabled for this run"
+          fi
+          set +e
           uv run python scripts/docker_smoke_test.py remote "$CANDIDATE_URL" \
-            --expected-model-version "$EXPECTED_MODEL_VERSION" \
-            --token-env SMOKE_BEARER_TOKEN --timeout 120
+            --expected-model-version "$expected" \
+            --token-env SMOKE_BEARER_TOKEN --timeout 120 2>&1 | tee "$RUNNER_TEMP/candidate-smoke.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ "$INJECT_FAILURE" == "true" ]]; then
+            if [[ $rc -eq 0 ]]; then
+              echo "::error::injected failure did NOT trigger: smoke test passed with a wrong expected version"
+            elif grep -qF "model_version == $expected (got '$EXPECTED_MODEL_VERSION')" "$RUNNER_TEMP/candidate-smoke.log"; then
+              echo "::notice::injected failure observed as expected (model version mismatch)"
+            else
+              echo "::error::candidate smoke test failed, but NOT for the injected reason; investigate"
+            fi
+            exit 1  # always fail when injecting, whatever the script returned
+          fi
+          exit "$rc"
 
       # ------------------------------------------------------------ promotion (first production change)
 
       - name: Promote candidate to 100% traffic
         id: promote
+        # Explicit guard on top of the default success(): an injected-failure run can never promote.
+        if: success() && !inputs.inject_candidate_smoke_failure
         timeout-minutes: 10
         env:
           REVISION: ${{ steps.names.outputs.revision }}
@@ -410,6 +444,7 @@ jobs:
           PROMOTED: ${{ steps.promote.outcome }}
           JOB_STATUS: ${{ job.status }}
           MODEL_VERSION: ${{ steps.deploy.outputs.model_version }}
+          INJECT_FAILURE: ${{ inputs.inject_candidate_smoke_failure }}
         run: |
           {
             echo "### Cloud Run release"
@@ -421,5 +456,6 @@ jobs:
             echo "| Previous stable revision | \`${STABLE:-unknown}\` |"
             echo "| Candidate revision | \`${REVISION:-not created}\` |"
             echo "| Promotion step | ${PROMOTED} |"
+            echo "| Failure injection | ${INJECT_FAILURE:-false} |"
             echo "| Job status | ${JOB_STATUS} |"
           } >> "$GITHUB_STEP_SUMMARY"
