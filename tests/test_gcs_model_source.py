@@ -254,17 +254,26 @@ def fake_clock(monkeypatch):
 
 
 @pytest.fixture()
-def gcs_server():
+def gcs_server(monkeypatch):
     """Local HTTP server answering GCS media downloads from ``responses`` (status, body) in order.
 
-    The last response repeats once the list is exhausted. ``requests`` records download requests only.
+    The last response repeats once the list is exhausted. ``requests`` records download requests;
+    any other request is recorded in ``other_requests`` and fails the test at teardown.
+
+    SDK >= 3.18 otherwise starts a background thread per client that GETs bucket metadata for
+    trace attributes, using api_core's default retry. ``fake_clock`` patches ``time`` in those
+    retry modules process-wide, so that thread's backoff sleeps (possibly from a previous test's
+    client, after its server closed) were recorded as download sleeps: the CI flake in
+    ``test_sdk_does_not_retry_permanent_errors[404-NotFound]``. Disable it, as production does
+    (``cd.yml`` sets the same variable on Cloud Run).
     """
-    state = types.SimpleNamespace(responses=[(200, b"")], requests=[])
+    monkeypatch.setenv("DISABLE_GCS_PYTHON_CLIENT_OTEL_BUCKET_METADATA", "true")
+    state = types.SimpleNamespace(responses=[(200, b"")], requests=[], other_requests=[])
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             if not self.path.startswith("/download/"):
-                # SDK >= 3.x queues a background bucket-metadata GET for trace attributes; not ours.
+                state.other_requests.append(self.path)
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -288,6 +297,7 @@ def gcs_server():
     yield state
     server.shutdown()
     server.server_close()
+    assert state.other_requests == [], "unexpected non-download SDK requests (background activity?)"
 
 
 def _sdk_download(state, tmp_path):
